@@ -117,6 +117,11 @@ struct Common {
     /// Hide <think>…</think> content in the output
     #[arg(long)]
     hide_thinking: bool,
+    /// Speculative decoding by prompt lookup: verify up to N tokens copied from
+    /// earlier in the context per step (0 = off). Output is unchanged; speeds up
+    /// text that repeats its context (code edits, quoting, summaries).
+    #[arg(long, default_value_t = 0)]
+    draft: usize,
     /// Check every layer's output for NaN/Inf (slower)
     #[arg(long)]
     check_numerics: bool,
@@ -295,7 +300,7 @@ fn cmd_run(c: &Common, prompt: &str, chat: bool, ids: bool) -> Result<()> {
     let mut sampler = Sampler::new(sampler_config(c, &l.model));
     let cancel = install_ctrlc();
     let stops = l.tok.stop_tokens();
-    let params = GenerateParams { max_tokens: c.max_tokens, stop_tokens: &stops, cancel: Some(&cancel) };
+    let params = GenerateParams { max_tokens: c.max_tokens, stop_tokens: &stops, cancel: Some(&cancel), draft: c.draft };
     // Templates with reasoning on open "<think>" in the prompt itself.
     let mut printer = Printer { hide_thinking: c.hide_thinking, in_think: text.trim_end().ends_with("<think>") };
     let mut out_ids = Vec::new();
@@ -358,7 +363,7 @@ fn cmd_chat(c: &Common, system: Option<String>) -> Result<()> {
         }
         let new = all[sess.tokens.len()..].to_vec();
         cancel.store(false, Ordering::SeqCst);
-        let params = GenerateParams { max_tokens: c.max_tokens, stop_tokens: &stops, cancel: Some(&cancel) };
+        let params = GenerateParams { max_tokens: c.max_tokens, stop_tokens: &stops, cancel: Some(&cancel), draft: c.draft };
         let mut printer = Printer { hide_thinking: c.hide_thinking, in_think: text.trim_end().ends_with("<think>") };
         let mut reply = String::new();
         let res = generate(&mut sess, &l.tok, &mut sampler, &new, &params, &mut |s, _| {
@@ -439,7 +444,11 @@ fn peak_rss_mb() -> f64 {
     // SAFETY: getrusage fills the struct we pass.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    ru.ru_maxrss as f64 / (1 << 20) as f64 // bytes on macOS
+    if cfg!(target_os = "macos") {
+        ru.ru_maxrss as f64 / (1 << 20) as f64 // bytes on macOS
+    } else {
+        ru.ru_maxrss as f64 / (1 << 10) as f64 // kilobytes on Linux
+    }
 }
 
 fn cmd_tokenize(path: &str, text: Option<&str>, file: Option<&str>) -> Result<()> {

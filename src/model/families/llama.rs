@@ -1,10 +1,12 @@
-//! Llama-style dense transformers: Llama 2/3, Qwen2 (q/k/v biases), Qwen3 (q/k norms).
+//! Llama-style transformers: Llama 2/3, Qwen2 (q/k/v biases), Qwen3 (q/k norms),
+//! and their mixture-of-experts variants: Mixtral (`llama` with stacked experts),
+//! Qwen2-MoE (plus a gated shared expert) and Qwen3-MoE.
 
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
-use crate::model::{Attention, Ffn, Layer, Loader, Mixer, Model, Rope, RopeStyle};
+use crate::model::{Attention, FeedForward, Ffn, Layer, Loader, Mixer, Model, Rope, RopeStyle};
 
 pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
     let ld = Loader::new(file, arch);
@@ -16,7 +18,9 @@ pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
     let eps = ld.f32("attention.layer_norm_rms_epsilon")?;
     let theta = ld.opt_f32("rope.freq_base").unwrap_or(10000.0);
     let n_rot = ld.opt_usize("rope.dimension_count").unwrap_or(head_dim);
-    let n_ff = ld.usize("feed_forward_length")?;
+    // Qwen2-MoE leaves the selected experts' weights as the softmax gave them;
+    // Mixtral and Qwen3-MoE renormalize them (llama.cpp hardcodes the same).
+    let norm_experts = arch != "qwen2moe";
     if ld.file.get(&format!("{arch}.rope.scaling.type")).and_then(|v| v.as_str()).is_some_and(|s| s != "none" && s != "linear") {
         return Err(Error::Model("unsupported RoPE scaling type".into()));
     }
@@ -57,10 +61,16 @@ pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
             }),
             post_mixer_norm: None,
             ffn_norm: ld.vector(&p("ffn_norm.weight"), d)?,
-            ffn: Ffn {
-                gate: ld.weight(&p("ffn_gate.weight"), n_ff, d)?,
-                up: ld.weight(&p("ffn_up.weight"), n_ff, d)?,
-                down: ld.weight(&p("ffn_down.weight"), d, n_ff)?,
+            ffn: match ld.moe(i, d, norm_experts)? {
+                Some(m) => FeedForward::Moe(m),
+                None => {
+                    let n_ff = ld.usize("feed_forward_length")?;
+                    FeedForward::Dense(Ffn {
+                        gate: ld.weight(&p("ffn_gate.weight"), n_ff, d)?,
+                        up: ld.weight(&p("ffn_up.weight"), n_ff, d)?,
+                        down: ld.weight(&p("ffn_down.weight"), d, n_ff)?,
+                    })
+                }
             },
             post_ffn_norm: None,
         });

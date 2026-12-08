@@ -100,13 +100,158 @@ pub struct Ffn {
     pub down: Weight,
 }
 
+/// How router logits become expert probabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gating {
+    /// Softmax over all experts (Mixtral, Qwen MoE).
+    Softmax,
+    /// Independent sigmoid per expert (LFM2-MoE, DeepSeek-V3 style).
+    Sigmoid,
+}
+
+impl Gating {
+    /// From GGUF `expert_gating_func` (llama.cpp numbering: 1 softmax, 2 sigmoid).
+    pub fn from_gguf(v: u64) -> Option<Gating> {
+        match v {
+            1 => Some(Gating::Softmax),
+            2 => Some(Gating::Sigmoid),
+            _ => None,
+        }
+    }
+}
+
+/// An always-on expert next to the routed ones (Qwen2-MoE). Its output is
+/// scaled by `sigmoid(gate · x)` when a gate is present.
+#[derive(Debug)]
+pub struct SharedExpert {
+    pub ffn: Ffn,
+    /// One row of `n_embd`.
+    pub gate: Option<Weight>,
+}
+
+/// Mixture-of-experts feed-forward: a router picks `n_used` of the experts
+/// per token, and their SwiGLU outputs are summed with the routing weights.
+#[derive(Debug)]
+pub struct Moe {
+    /// `n_expert x n_embd` router.
+    pub router: Weight,
+    /// Per-expert views into the stacked `*_exps` tensors (no copies).
+    pub gate: Vec<Weight>,
+    pub up: Vec<Weight>,
+    pub down: Vec<Weight>,
+    pub n_used: usize,
+    pub gating: Gating,
+    /// Renormalize the selected experts' weights to sum to 1.
+    pub norm_weights: bool,
+    /// Multiply the final routing weights by this (1.0 = none).
+    pub weights_scale: f32,
+    /// Added to the probabilities for choosing experts only, not for weighting them.
+    pub selection_bias: Option<Vec<f32>>,
+    pub shared: Option<SharedExpert>,
+}
+
+impl Moe {
+    pub fn n_expert(&self) -> usize {
+        self.gate.len()
+    }
+
+    pub fn n_ff(&self) -> usize {
+        self.up.first().map(|w| w.rows).unwrap_or(0)
+    }
+
+    /// Pick experts for one token from its router logits. Writes `n_used` expert
+    /// ids and their weights; `probs` is scratch of length `n_expert`.
+    /// Matches llama.cpp's `build_moe_ffn`.
+    pub fn route(&self, logits: &[f32], probs: &mut [f32], ids: &mut [u32], weights: &mut [f32]) {
+        let ne = self.n_expert();
+        let k = self.n_used;
+        debug_assert!(logits.len() >= ne && probs.len() >= ne && ids.len() >= k && weights.len() >= k);
+        match self.gating {
+            Gating::Softmax => {
+                let m = logits[..ne].iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+                let mut sum = 0f32;
+                for (p, &l) in probs[..ne].iter_mut().zip(logits) {
+                    *p = (l - m).exp();
+                    sum += *p;
+                }
+                for p in &mut probs[..ne] {
+                    *p /= sum;
+                }
+            }
+            Gating::Sigmoid => {
+                for (p, &l) in probs[..ne].iter_mut().zip(logits) {
+                    *p = 1.0 / (1.0 + (-l).exp());
+                }
+            }
+        }
+        // Top-k by (biased) score; ties go to the lower expert id. k is small, so
+        // a partial insertion sort beats sorting all experts.
+        let score = |e: usize| probs[e] + self.selection_bias.as_ref().map_or(0.0, |b| b[e]);
+        let mut n = 0;
+        for e in 0..ne {
+            let s = score(e);
+            if s.is_nan() {
+                continue;
+            }
+            if n == k && s <= score(ids[k - 1] as usize) {
+                continue;
+            }
+            let mut i = n.min(k - 1);
+            if n < k {
+                n += 1;
+            }
+            while i > 0 && score(ids[i - 1] as usize) < s {
+                ids[i] = ids[i - 1];
+                i -= 1;
+            }
+            ids[i] = e as u32;
+        }
+        // Fewer than k usable scores only happens with NaN logits; fill deterministically
+        // so callers never read stale ids (the NaN shows up in the output and is caught).
+        for i in n..k {
+            ids[i] = i as u32;
+        }
+        let mut sum = 0f32;
+        for i in 0..k {
+            weights[i] = probs[ids[i] as usize];
+            sum += weights[i];
+        }
+        let mut scale = if self.weights_scale != 0.0 { self.weights_scale } else { 1.0 };
+        if self.norm_weights {
+            // llama.cpp clamps the sum to the smallest normal f16 to avoid dividing by 0.
+            scale /= sum.max(6.103_515_6e-5);
+        }
+        if scale != 1.0 {
+            for w in &mut weights[..k] {
+                *w *= scale;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum FeedForward {
+    Dense(Ffn),
+    Moe(Moe),
+}
+
+impl FeedForward {
+    /// Widest intermediate activation the engine must hold for this block.
+    pub fn max_width(&self) -> usize {
+        match self {
+            FeedForward::Dense(f) => f.up.rows,
+            FeedForward::Moe(m) => m.shared.as_ref().map_or(0, |s| s.ffn.up.rows),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Layer {
     pub norm: Vec<f32>,
     pub mixer: Mixer,
     pub post_mixer_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
-    pub ffn: Ffn,
+    pub ffn: FeedForward,
     pub post_ffn_norm: Option<Vec<f32>>,
 }
 
@@ -145,7 +290,11 @@ impl Model {
     }
 
     pub fn max_ffn(&self) -> usize {
-        self.layers.iter().map(|l| l.ffn.up.rows).max().unwrap_or(0)
+        self.layers.iter().map(|l| l.ffn.max_width()).max().unwrap_or(0)
+    }
+
+    pub fn is_moe(&self) -> bool {
+        self.layers.iter().any(|l| matches!(l.ffn, FeedForward::Moe(_)))
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -172,10 +321,45 @@ impl Model {
                     return bad(format!("layer {i}: post-norm size mismatch"));
                 }
             }
-            let f = &l.ffn;
-            if f.gate.cols != d || f.up.cols != d || f.gate.rows != f.up.rows || f.down.cols != f.up.rows || f.down.rows != d
-            {
-                return bad(format!("layer {i}: FFN shapes are inconsistent"));
+            let ffn_ok = |f: &Ffn| {
+                f.gate.cols == d && f.up.cols == d && f.gate.rows == f.up.rows && f.down.cols == f.up.rows && f.down.rows == d
+            };
+            match &l.ffn {
+                FeedForward::Dense(f) => {
+                    if !ffn_ok(f) {
+                        return bad(format!("layer {i}: FFN shapes are inconsistent"));
+                    }
+                }
+                FeedForward::Moe(m) => {
+                    let ne = m.n_expert();
+                    if ne == 0 || m.up.len() != ne || m.down.len() != ne {
+                        return bad(format!("layer {i}: expert tensors disagree on the expert count"));
+                    }
+                    if m.n_used == 0 || m.n_used > ne {
+                        return bad(format!("layer {i}: {} experts used out of {ne}", m.n_used));
+                    }
+                    if m.router.rows != ne || m.router.cols != d {
+                        return bad(format!("layer {i}: router shape mismatch"));
+                    }
+                    let ff = m.n_ff();
+                    for e in 0..ne {
+                        let f = (&m.gate[e], &m.up[e], &m.down[e]);
+                        if f.0.cols != d || f.1.cols != d || f.0.rows != ff || f.1.rows != ff || f.2.cols != ff || f.2.rows != d {
+                            return bad(format!("layer {i}: expert {e} shapes are inconsistent"));
+                        }
+                    }
+                    if m.selection_bias.as_ref().is_some_and(|b| b.len() != ne) {
+                        return bad(format!("layer {i}: expert bias size mismatch"));
+                    }
+                    if !m.weights_scale.is_finite() {
+                        return bad(format!("layer {i}: bad expert weight scale"));
+                    }
+                    if let Some(s) = &m.shared {
+                        if !ffn_ok(&s.ffn) || s.gate.as_ref().is_some_and(|g| g.rows != 1 || g.cols != d) {
+                            return bad(format!("layer {i}: shared expert shapes are inconsistent"));
+                        }
+                    }
+                }
             }
             match &l.mixer {
                 Mixer::Attention(a) => {
@@ -235,8 +419,23 @@ impl Model {
                 Mixer::ShortConv(_) => n_conv += 1,
             }
         }
+        let moe = self.layers.iter().find_map(|l| match &l.ffn {
+            FeedForward::Moe(m) => Some(m),
+            _ => None,
+        });
+        let n_moe = self.layers.iter().filter(|l| matches!(l.ffn, FeedForward::Moe(_))).count();
+        let moe = match moe {
+            Some(m) => format!(
+                ", MoE in {n_moe} layers: {} of {} experts{} (expert ffn {})",
+                m.n_used,
+                m.n_expert(),
+                if m.shared.is_some() { " + shared" } else { "" },
+                m.n_ff()
+            ),
+            None => String::new(),
+        };
         format!(
-            "{} ({}): {} layers [{} attention, {} sliding-window, {} short-conv], d={}, vocab={}",
+            "{} ({}): {} layers [{} attention, {} sliding-window, {} short-conv], d={}, vocab={}{}",
             self.name,
             self.arch,
             self.layers.len(),
@@ -244,7 +443,8 @@ impl Model {
             n_swa,
             n_conv,
             self.n_embd,
-            self.n_vocab
+            self.n_vocab,
+            moe
         )
     }
 }

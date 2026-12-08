@@ -1,12 +1,14 @@
 //! Liquid LFM2/LFM3: hybrid of gated short convolutions and (sliding-window)
 //! attention with per-head q/k norms, an optional sigmoid output gate, and
 //! optional sandwich norms. Layers with 0 KV heads are short-conv layers.
+//! LFM2-MoE swaps the FFN of all but the first few layers for sigmoid-routed
+//! experts with a selection bias.
 
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::gguf::GgufFile;
-use crate::model::{Attention, Ffn, Layer, Loader, Mixer, Model, Rope, RopeStyle, ShortConv};
+use crate::model::{Attention, FeedForward, Ffn, Layer, Loader, Mixer, Model, Rope, RopeStyle, ShortConv};
 
 pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
     let ld = Loader::new(file, arch);
@@ -22,7 +24,6 @@ pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
     let window = ld.opt_usize("attention.sliding_window");
     let swa = ld.per_layer_bool("attention.sliding_window_pattern", n_layer).unwrap_or(vec![false; n_layer]);
     let conv_len = ld.usize("shortconv.l_cache")?;
-    let n_ff = ld.usize("feed_forward_length")?;
 
     let tok_embd_t = file.tensor("token_embd.weight").ok_or(Error::MissingTensor("token_embd.weight".into()))?;
     let n_vocab = *tok_embd_t.dims.get(1).ok_or(Error::Model("token_embd is 1-D".into()))?;
@@ -82,10 +83,16 @@ pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
             mixer,
             post_mixer_norm: ld.opt_vector(&p("post_attention_norm.weight"), d)?,
             ffn_norm: ld.vector(&p("ffn_norm.weight"), d)?,
-            ffn: Ffn {
-                gate: ld.weight(&p("ffn_gate.weight"), n_ff_of(&ld, i, n_ff)?, d)?,
-                up: ld.weight(&p("ffn_up.weight"), n_ff_of(&ld, i, n_ff)?, d)?,
-                down: ld.weight(&p("ffn_down.weight"), d, n_ff_of(&ld, i, n_ff)?)?,
+            ffn: match ld.moe(i, d, true)? {
+                Some(m) => FeedForward::Moe(m),
+                None => {
+                    let n_ff = n_ff_of(&ld, i, ld.usize("feed_forward_length")?)?;
+                    FeedForward::Dense(Ffn {
+                        gate: ld.weight(&p("ffn_gate.weight"), n_ff, d)?,
+                        up: ld.weight(&p("ffn_up.weight"), n_ff, d)?,
+                        down: ld.weight(&p("ffn_down.weight"), d, n_ff)?,
+                    })
+                }
             },
             post_ffn_norm: ld.opt_vector(&p("post_ffw_norm.weight"), d)?,
         });

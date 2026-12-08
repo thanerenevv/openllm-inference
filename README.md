@@ -21,13 +21,38 @@ cargo build --release
 
 Common flags: `--ctx` (default 8192), `-t/--threads`, `--temp`, `--top-k`, `--top-p`,
 `--min-p`, `--repeat-penalty`, `--seed`, `-n/--max-tokens`, `--think/--no-think`,
-`--hide-thinking`, `--check-numerics`, `--quiet`. Sampling defaults come from the model
-file when it has them. Ctrl-C stops generation cleanly.
+`--hide-thinking`, `--draft N`, `--check-numerics`, `--quiet`. Sampling defaults come from
+the model file when it has them. Ctrl-C stops generation cleanly.
+
+### Speculative decoding (`--draft N`)
+
+`--draft 8` turns on prompt-lookup decoding. Each step, the engine finds the most recent
+earlier occurrence of the last 2–4 tokens in the context and proposes up to N of the tokens
+that followed it. It then checks the whole draft in one forward pass. Decode is
+memory-bandwidth bound, and checking k tokens reads each weight once, so a pass costs little
+more than a single token. Every accepted draft token is a step saved.
+
+The output does not change. Each position is sampled with the normal sampler, in order, and
+a draft token is kept only if the sample equals it. For a deterministic draft, that is exact
+speculative sampling. Greedy runs give identical text, and seeded runs give identical text up
+to float rounding. The gain depends on how much the output repeats its context: code edits,
+quoting, summaries and structured output repeat a lot, while free-form prose repeats little.
+The stats line reports the acceptance rate. The draft length adapts: it halves after an
+outright rejection and doubles after a fully accepted draft.
 
 ## Supported
 
 - **Families:** LFM2/LFM3 (attention + short-conv hybrids, sliding window), Llama 2/3,
-  Qwen2, Qwen3. Dense models only for now.
+  Qwen2, Qwen3.
+- **Mixture of experts:** Qwen3-MoE (`qwen3moe`), Qwen2-MoE (`qwen2moe`, with its gated
+  shared expert), Mixtral (stacked-expert `llama` GGUFs) and LFM2-MoE (`lfm2moe`: sigmoid
+  routing with a selection bias, leading dense layers). Routing follows llama.cpp's
+  `build_moe_ffn`: softmax or sigmoid gating, optional selection bias, top-k,
+  renormalization, weight scale. Expert weights stay in the mmap as per-expert views.
+  The CPU kernel groups tokens by expert, so each expert's weights are read once per
+  forward pass. It runs all selected experts' gate/up projections as one parallel job and
+  all their down projections as a second. Experts that get many prompt tokens go through
+  the GEMM path.
 - **Weight types:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K.
   NEON kernels cover Q4_0, Q8_0, Q4_K, Q5_K, Q6_K and the float types; the others use
   the scalar reference path.
@@ -75,7 +100,8 @@ src/backend/           Backend trait; CPU backend, NEON kernels, thread pool, Ac
 src/tokenizer.rs       byte-level BPE
 src/chat.rs            chat templates
 src/sampler.rs         temperature, top-k, top-p, min-p, repetition penalty
-src/generate.rs        the generation loop and stats
+src/lookup.rs          prompt-lookup drafting for speculative decoding
+src/generate.rs        the generation loop (with draft verification) and stats
 src/main.rs            CLI
 tools/                 dev-only checks against llama.cpp and Hugging Face (never linked)
 docs/superpowers/specs design document
@@ -83,8 +109,9 @@ docs/superpowers/specs design document
 
 **Adding a model family:** write `src/model/families/<name>.rs`. It reads the GGUF keys and
 tensors into the shared `Model` structure, then registers it in `families/mod.rs`. The
-engine core shouldn't need changes for a dense model built from attention, short-conv,
-RMSNorm and SwiGLU.
+engine core shouldn't need changes for a model built from attention, short-conv, RMSNorm
+and SwiGLU, dense or MoE: `Loader::moe` reads the standard `ffn_*_exps` / `ffn_gate_inp` /
+`*_shexp` tensors and `expert_*` keys.
 
 ## Tests
 
@@ -96,7 +123,17 @@ cargo test --release
 - The parser and model loader are tested against truncated and corrupted files, so bad
   input gives an error, never a crash.
 - Attention paths are tested against a naive implementation.
+- MoE: the grouped expert kernel is tested against a per-token reference (F32 and Q8_0
+  experts, softmax/sigmoid gating, selection bias, both matmul paths). End to end, a
+  synthetic MoE whose experts are copies of a dense FFN must match the dense model, and a
+  shared-expert model must match its dense equivalent.
+- Speculative decoding: `verify` + `rewind` must leave the same KV and short-conv state as
+  feeding only the kept tokens. Generation with drafts must give the same tokens and the
+  same final state as without, under greedy, seeded and repetition-penalized sampling.
 - End-to-end tests run on the real LFM3 model when `models/LFM3-1.7B-Q8_0.gguf` is present.
+
+The engine targets Apple Silicon, but it builds and its tests pass on Linux (x86-64 or
+aarch64) for CI. There it uses the scalar and portable kernels, without Accelerate.
 
 Environment knob: `OPENLLM_SPIN_US` (default 500) sets how long idle worker threads spin
 before sleeping.

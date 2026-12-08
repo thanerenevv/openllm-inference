@@ -13,7 +13,7 @@ pub mod pool;
 pub mod simd;
 
 use crate::kv::{ConvState, KvLayer};
-use crate::model::{Attention, Rope};
+use crate::model::{Attention, Moe, Rope};
 use crate::tensor::Weight;
 
 pub trait Backend: Send + Sync {
@@ -48,6 +48,7 @@ pub trait Backend: Send + Sync {
 
     /// Gated short convolution: given `bcx` `[n_tok][3 * d]` = [B, C, x],
     /// `out = C * causal_depthwise_conv(B * x)`, updating the rolling state.
+    /// Must call `state.record` with the input window so the state can be rewound.
     fn short_conv(
         &self,
         bcx: &[f32],
@@ -58,6 +59,11 @@ pub trait Backend: Send + Sync {
         n_tok: usize,
         out: &mut [f32],
     );
+
+    /// Mixture-of-experts SwiGLU FFN over rows of `x` (`[n_tok][n_embd]`): route
+    /// each token to `moe.n_used` experts (`Moe::route`) and write the weighted
+    /// sum of their outputs to `out`. A shared expert, if any, is the caller's.
+    fn moe_ffn(&self, moe: &Moe, x: &[f32], n_tok: usize, out: &mut [f32]);
 
     /// `gate = silu(gate) * up`
     fn swiglu(&self, gate: &mut [f32], up: &[f32]);

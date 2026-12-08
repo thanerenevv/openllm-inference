@@ -2,6 +2,7 @@
 //! output rows, plus attention, RoPE, short conv and elementwise ops.
 
 mod attn;
+mod moe;
 
 use std::sync::Mutex;
 
@@ -11,7 +12,7 @@ use super::kernels::{dot_fn, dot_float};
 use super::pool::{SyncPtr, ThreadPool, WorkQueue};
 use super::{Backend, simd};
 use crate::kv::{ConvState, KvLayer};
-use crate::model::{Attention, Rope, RopeStyle};
+use crate::model::{Attention, Moe, Rope, RopeStyle};
 use crate::quant::{ActFormat, quantize_act};
 use crate::tensor::Weight;
 
@@ -26,6 +27,8 @@ pub struct CpuBackend {
     attn_big: Mutex<Vec<f32>>,
     /// Dequantized weight block for the GEMM prefill path.
     wbuf: Mutex<Vec<f32>>,
+    /// Routing tables and expert activations for MoE layers.
+    moe: Mutex<moe::MoeScratch>,
     /// Use Accelerate SGEMM when a matmul covers at least this many tokens (0 = never).
     pub gemm_min_tokens: usize,
 }
@@ -46,6 +49,7 @@ impl CpuBackend {
             conv_scratch: Mutex::new(Vec::new()),
             wbuf: Mutex::new(Vec::new()),
             attn_big: Mutex::new(Vec::new()),
+            moe: Mutex::new(moe::MoeScratch::default()),
             gemm_min_tokens: if super::accelerate::AVAILABLE { 32 } else { 0 },
         }
     }
@@ -55,7 +59,9 @@ impl CpuBackend {
     fn matmul_gemm(&self, w: &Weight, x: &[f32], n_tok: usize, out: &mut [f32]) {
         let (rows, cols) = (w.rows, w.cols);
         // ~8 MB of f32 weights per block keeps the buffer cache-friendly.
-        let block = ((8 << 20) / (cols * 4)).clamp(16, rows);
+        // At least 16 rows per block, but never more than the matrix has (MoE routers
+        // and shared-expert gates can have fewer than 16 rows).
+        let block = ((8 << 20) / (cols * 4)).max(16).min(rows);
         let mut wbuf = lock(&self.wbuf);
         if wbuf.len() < block * cols {
             wbuf.resize(block * cols, 0.0);
@@ -301,6 +307,7 @@ impl Backend for CpuBackend {
             }
         }
         let seq = &seq[..need];
+        state.record(seq, n_tok);
         let outp = SyncPtr(out.as_mut_ptr());
         let work = |r: std::ops::Range<usize>| {
             for t in r {
@@ -319,6 +326,10 @@ impl Backend for CpuBackend {
         };
         if n_tok >= 8 { self.par_for(n_tok, 4, &work) } else { work(0..n_tok) }
         state.prev.copy_from_slice(&seq[n_tok * d..(n_tok + hist) * d]);
+    }
+
+    fn moe_ffn(&self, moe: &Moe, x: &[f32], n_tok: usize, out: &mut [f32]) {
+        self.moe_ffn_impl(moe, x, n_tok, out)
     }
 
     fn swiglu(&self, gate: &mut [f32], up: &[f32]) {

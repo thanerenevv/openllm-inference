@@ -15,9 +15,12 @@ type BuildFn = fn(&Arc<GgufFile>, &str) -> Result<Model>;
 const FAMILIES: &[(&str, BuildFn)] = &[
     ("lfm3", lfm3::build),
     ("lfm2", lfm3::build),
+    ("lfm2moe", lfm3::build),
     ("llama", llama::build),
     ("qwen2", llama::build),
     ("qwen3", llama::build),
+    ("qwen2moe", llama::build),
+    ("qwen3moe", llama::build),
 ];
 
 pub fn supported() -> Vec<&'static str> {

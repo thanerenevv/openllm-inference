@@ -95,6 +95,91 @@ impl<'a> Loader<'a> {
         Ok(Weight::new(name.into(), t.ty, rows, cols, self.file.tensor_data(t), keep))
     }
 
+    /// A stacked expert tensor with GGUF dims [cols, rows, n_expert], returned as
+    /// one `rows x cols` view per expert. The views share the mmapped bytes.
+    pub fn expert_weights(&self, name: &str, n_expert: usize, rows: usize, cols: usize) -> Result<Vec<Weight>> {
+        let t = self.file.tensor(name).ok_or_else(|| Error::MissingTensor(name.into()))?;
+        let want = vec![cols, rows, n_expert];
+        if t.dims != want {
+            return Err(Error::BadShape { name: name.into(), got: t.dims.clone(), expected: want });
+        }
+        if !t.ty.is_supported() {
+            return Err(Error::UnsupportedType { tensor: name.into(), ty: t.ty.name() });
+        }
+        let data = self.file.tensor_data(t);
+        let per = t.ty.row_bytes(cols) * rows;
+        if per == 0 || data.len() != per * n_expert {
+            return Err(Error::BadShape { name: name.into(), got: t.dims.clone(), expected: want });
+        }
+        let keep: Arc<dyn std::any::Any + Send + Sync> = self.file.clone();
+        Ok(data
+            .chunks_exact(per)
+            .enumerate()
+            .map(|(e, bytes)| Weight::new(format!("{name}[{e}]"), t.ty, rows, cols, bytes, keep.clone()))
+            .collect())
+    }
+
+    /// The `[rows, n_expert]` of a stacked expert tensor, read from its dims.
+    pub fn expert_dims(&self, name: &str) -> Result<(usize, usize)> {
+        let t = self.file.tensor(name).ok_or_else(|| Error::MissingTensor(name.into()))?;
+        match t.dims[..] {
+            [_, rows, n] => Ok((rows, n)),
+            _ => Err(Error::BadShape { name: name.into(), got: t.dims.clone(), expected: vec![0, 0, 0] }),
+        }
+    }
+
+    /// The routed (and optional shared) experts of layer `i`, if it has any.
+    /// `norm_default` is the family's choice when the file doesn't say whether
+    /// to renormalize the selected experts' weights.
+    pub fn moe(&self, i: usize, d: usize, norm_default: bool) -> Result<Option<crate::model::Moe>> {
+        use crate::model::{Ffn, Gating, Moe, SharedExpert};
+        let p = |s: &str| format!("blk.{i}.{s}");
+        if !self.has(&p("ffn_gate_inp.weight")) {
+            return Ok(None);
+        }
+        let n_expert = self.usize("expert_count")?;
+        let n_used = self.usize("expert_used_count")?;
+        if n_expert == 0 || n_used == 0 || n_used > n_expert || n_expert > 4096 {
+            return Err(Error::Model(format!("layer {i}: {n_used} of {n_expert} experts is not a valid MoE")));
+        }
+        let (n_ff, ne) = self.expert_dims(&p("ffn_up_exps.weight"))?;
+        if ne != n_expert {
+            return Err(Error::Model(format!("layer {i}: expert tensors hold {ne} experts, metadata says {n_expert}")));
+        }
+        let gating = match self.opt_usize("expert_gating_func") {
+            None => Gating::Softmax,
+            Some(v) => Gating::from_gguf(v as u64)
+                .ok_or_else(|| Error::Model(format!("unsupported expert gating function {v}")))?,
+        };
+        let norm_weights = self.file.get(&self.key("expert_weights_norm")).and_then(|v| v.as_bool()).unwrap_or(norm_default);
+        let shared = if self.has(&p("ffn_up_shexp.weight")) {
+            let t = self.file.tensor(&p("ffn_up_shexp.weight")).ok_or_else(|| Error::MissingTensor(p("ffn_up_shexp.weight")))?;
+            let ff = *t.dims.get(1).ok_or_else(|| Error::Model(format!("layer {i}: 1-D shared expert")))?;
+            Some(SharedExpert {
+                ffn: Ffn {
+                    gate: self.weight(&p("ffn_gate_shexp.weight"), ff, d)?,
+                    up: self.weight(&p("ffn_up_shexp.weight"), ff, d)?,
+                    down: self.weight(&p("ffn_down_shexp.weight"), d, ff)?,
+                },
+                gate: self.opt_weight(&p("ffn_gate_inp_shexp.weight"), 1, d)?,
+            })
+        } else {
+            None
+        };
+        Ok(Some(Moe {
+            router: self.weight(&p("ffn_gate_inp.weight"), n_expert, d)?,
+            gate: self.expert_weights(&p("ffn_gate_exps.weight"), n_expert, n_ff, d)?,
+            up: self.expert_weights(&p("ffn_up_exps.weight"), n_expert, n_ff, d)?,
+            down: self.expert_weights(&p("ffn_down_exps.weight"), n_expert, d, n_ff)?,
+            n_used,
+            gating,
+            norm_weights,
+            weights_scale: self.opt_f32("expert_weights_scale").unwrap_or(1.0),
+            selection_bias: self.opt_vector(&p("exp_probs_b.bias"), n_expert)?,
+            shared,
+        }))
+    }
+
     pub fn opt_weight(&self, name: &str, rows: usize, cols: usize) -> Result<Option<Weight>> {
         if self.has(name) { self.weight(name, rows, cols).map(Some) } else { Ok(None) }
     }

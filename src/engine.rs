@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
-use crate::kv::{LayerState, State};
-use crate::model::{Mixer, Model};
+use crate::kv::{LayerState, REWIND_MAX, State};
+use crate::model::{FeedForward, Mixer, Model};
 
 pub struct SessionConfig {
     /// Maximum number of tokens (prompt + generated) this session can hold.
@@ -34,6 +34,9 @@ struct Scratch {
     big1: Vec<f32>,
     big2: Vec<f32>,
     out: Vec<f32>,
+    /// Shared-expert output and its per-token gate (MoE models only).
+    out2: Vec<f32>,
+    sgate: Vec<f32>,
     logits: Vec<f32>,
 }
 
@@ -46,13 +49,18 @@ pub struct Session {
     pos: usize,
     /// Tokens currently in the context, in order.
     pub tokens: Vec<u32>,
+    /// Token count of the last forward call (what `rewind` can undo).
+    last_call: usize,
+    /// Per-token logits of the last `verify` call, `[n][n_vocab]`.
+    verify_logits: Vec<f32>,
 }
 
 impl Session {
     /// Estimated bytes of session memory (KV caches + scratch) for these settings.
     pub fn estimate_bytes(model: &Model, cfg: &SessionConfig) -> usize {
         let (_, total) = Self::scratch_sizes(model, cfg.chunk);
-        State::bytes_for(model, cfg.ctx, cfg.chunk).saturating_add(total.saturating_mul(4))
+        let moe = if model.is_moe() { cfg.chunk.saturating_mul(model.n_embd + 1) } else { 0 };
+        State::bytes_for(model, cfg.ctx, cfg.chunk).saturating_add(total.saturating_add(moe).saturating_mul(4))
     }
 
     fn scratch_sizes(model: &Model, chunk: usize) -> ([usize; 6], usize) {
@@ -96,10 +104,12 @@ impl Session {
             big1: vec![0.0; bd],
             big2: vec![0.0; bd],
             out: vec![0.0; xd],
+            out2: if model.is_moe() { vec![0.0; xd] } else { Vec::new() },
+            sgate: if model.is_moe() { vec![0.0; cfg.chunk] } else { Vec::new() },
             logits: vec![0.0; vd],
         };
         let state = State::new(&model, cfg.ctx, cfg.chunk);
-        Ok(Session { model, backend, state, cfg, s, pos: 0, tokens: Vec::new() })
+        Ok(Session { model, backend, state, cfg, s, pos: 0, tokens: Vec::new(), last_call: 0, verify_logits: Vec::new() })
     }
 
     pub fn pos(&self) -> usize {
@@ -110,7 +120,73 @@ impl Session {
         self.cfg.ctx
     }
 
+    /// Most tokens one `verify` call takes.
+    pub fn max_verify(&self) -> usize {
+        REWIND_MAX.min(self.cfg.chunk)
+    }
+
+    /// Feed a short run of tokens (a sampled token plus a speculative draft) and
+    /// keep the logits after each of them; read them with `verify_row`. The call
+    /// can then be partly undone with `rewind`.
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 || n > self.max_verify() {
+            return Err(Error::InvalidArg(format!("verify takes 1..={} tokens, got {n}", self.max_verify())));
+        }
+        if self.pos + n > self.cfg.ctx {
+            return Err(Error::ContextFull { ctx: self.cfg.ctx });
+        }
+        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= self.model.n_vocab) {
+            return Err(Error::InvalidArg(format!("token id {bad} is outside the vocabulary")));
+        }
+        let v = self.model.n_vocab;
+        let mut buf = std::mem::take(&mut self.verify_logits);
+        if buf.len() < n * v {
+            buf.resize(self.max_verify() * v, 0.0);
+        }
+        let r = self.forward_chunk(tokens, false, Some(&mut buf[..n * v]));
+        let finite = buf[..n * v].iter().all(|x| x.is_finite());
+        self.verify_logits = buf;
+        match r {
+            Err(e) => {
+                self.reset();
+                Err(e)
+            }
+            Ok(()) if !finite => {
+                self.reset();
+                Err(Error::Numerics("model produced non-finite logits".into()))
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// Logits after the `i`-th token of the last `verify` call.
+    pub fn verify_row(&self, i: usize) -> &[f32] {
+        let v = self.model.n_vocab;
+        &self.verify_logits[i * v..(i + 1) * v]
+    }
+
+    /// Drop the last `n` tokens. They must all come from the most recent forward
+    /// call, and that call must have been short (at most `max_verify` tokens).
+    pub fn rewind(&mut self, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.last_call {
+            return Err(Error::InvalidArg(format!("can only rewind within the last call ({} tokens)", self.last_call)));
+        }
+        let keep = self.last_call - n;
+        if !self.state.rewind(keep, self.last_call) {
+            return Err(Error::InvalidArg("the last call was too long to rewind".into()));
+        }
+        self.pos -= n;
+        self.tokens.truncate(self.pos);
+        self.last_call = 0;
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
+        self.last_call = 0;
         self.pos = 0;
         self.tokens.clear();
         self.state.reset();
@@ -226,11 +302,33 @@ impl Session {
 
             // Feed-forward
             b.rmsnorm(&s.x[..n * d], &layer.ffn_norm, eps, d, &mut s.h[..n * d]);
-            let ff = layer.ffn.up.rows;
-            let (g, u) = (&mut s.big1[..n * ff], &mut s.big2[..n * ff]);
-            b.matmul_multi(&[&layer.ffn.gate, &layer.ffn.up], &s.h[..n * d], n, &mut [&mut *g, &mut *u]);
-            b.swiglu(g, u);
-            b.matmul(&layer.ffn.down, g, n, &mut s.out[..n * d]);
+            match &layer.ffn {
+                FeedForward::Dense(f) => {
+                    let ff = f.up.rows;
+                    let (g, u) = (&mut s.big1[..n * ff], &mut s.big2[..n * ff]);
+                    b.matmul_multi(&[&f.gate, &f.up], &s.h[..n * d], n, &mut [&mut *g, &mut *u]);
+                    b.swiglu(g, u);
+                    b.matmul(&f.down, g, n, &mut s.out[..n * d]);
+                }
+                FeedForward::Moe(moe) => {
+                    b.moe_ffn(moe, &s.h[..n * d], n, &mut s.out[..n * d]);
+                    if let Some(sh) = &moe.shared {
+                        let ff = sh.ffn.up.rows;
+                        let (g, u, sg) = (&mut s.big1[..n * ff], &mut s.big2[..n * ff], &mut s.sgate[..n]);
+                        match &sh.gate {
+                            Some(gw) => b.matmul_multi(&[&sh.ffn.gate, &sh.ffn.up, gw], &s.h[..n * d], n, &mut [&mut *g, &mut *u, &mut *sg]),
+                            None => b.matmul_multi(&[&sh.ffn.gate, &sh.ffn.up], &s.h[..n * d], n, &mut [&mut *g, &mut *u]),
+                        }
+                        b.swiglu(g, u);
+                        let so = &mut s.out2[..n * d];
+                        b.matmul(&sh.ffn.down, g, n, so);
+                        if sh.gate.is_some() {
+                            b.head_gate(so, sg, n, 1, d);
+                        }
+                        b.add(&mut s.out[..n * d], so);
+                    }
+                }
+            }
             if let Some(w) = &layer.post_ffn_norm {
                 b.rmsnorm_inplace(&mut s.out[..n * d], w, eps, d);
             }
@@ -261,6 +359,7 @@ impl Session {
 
         self.pos += n;
         self.tokens.extend_from_slice(tokens);
+        self.last_call = n;
         Ok(())
     }
 }

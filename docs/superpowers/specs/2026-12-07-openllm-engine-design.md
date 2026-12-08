@@ -36,8 +36,9 @@ Out of v1, but the core should not block it:
 - **Mixture-of-experts** (for example the Qwen4-35B-A3B already in `~/colibri-models`). The
   Backend trait and per-layer design must leave room for a future expert-routed FFN op
   (router matvec, top-k selection, gathering expert weights by index) without reshaping
-  existing ops. Nothing MoE-specific is implemented. Streaming experts from SSD for models
-  bigger than RAM is a separate future design.
+  existing ops. *(Since implemented, 2026-12-08: `Backend::moe_ffn`, `model::Moe`,
+  `Loader::moe`; see the README. Streaming experts from SSD for models bigger than RAM is
+  still a separate future design.)*
 - **SentencePiece tokenizers** (Gemma, Mistral, older Llama). The tokenizer module sits behind
   a trait so a second implementation can be added later.
 
