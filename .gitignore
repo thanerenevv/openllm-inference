@@ -1,0 +1,6 @@
+/target
+/models
+/tools/venv
+/tools/ref/
+/tools/hf*/
+.DS_Store
