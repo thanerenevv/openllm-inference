@@ -26,6 +26,16 @@ impl<'a> Loader<'a> {
         self.file.req_usize(&self.key(k))
     }
 
+    /// `block_count`, bounded by the tensor count (every layer has tensors), so a
+    /// corrupted value fails here instead of sizing huge per-layer tables.
+    pub fn n_layer(&self) -> Result<usize> {
+        let n = self.usize("block_count")?;
+        if n == 0 || n > self.file.tensors.len() {
+            return Err(Error::Model(format!("implausible block_count {n}")));
+        }
+        Ok(n)
+    }
+
     pub fn opt_usize(&self, k: &str) -> Option<usize> {
         self.file.get_u64(&self.key(k)).map(|v| v as usize)
     }

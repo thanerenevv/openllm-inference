@@ -72,9 +72,19 @@ pub fn default_threads() -> usize {
 }
 
 pub fn physical_memory() -> Option<usize> {
-    sysctl_usize("hw.memsize")
+    #[cfg(target_os = "macos")]
+    {
+        sysctl_usize("hw.memsize")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: plain libc queries with no pointers.
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        if pages <= 0 || size <= 0 { None } else { (pages as usize).checked_mul(size as usize) }
+    }
 }
 
+#[cfg(target_os = "macos")]
 fn sysctl_usize(name: &str) -> Option<usize> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut v: u64 = 0;
@@ -88,6 +98,12 @@ fn sysctl_usize(name: &str) -> Option<usize> {
     }
     // Some sysctls are 32-bit.
     Some(if len == 4 { (v & 0xffff_ffff) as usize } else { v as usize })
+}
+
+/// Other platforms (Linux builds for development and CI): no per-cluster core counts.
+#[cfg(not(target_os = "macos"))]
+fn sysctl_usize(_name: &str) -> Option<usize> {
+    None
 }
 
 fn set_interactive_qos() {

@@ -8,7 +8,7 @@ use crate::model::{Attention, Ffn, Layer, Loader, Mixer, Model, Rope, RopeStyle}
 
 pub fn build(file: &Arc<GgufFile>, arch: &str) -> Result<Model> {
     let ld = Loader::new(file, arch);
-    let n_layer = ld.usize("block_count")?;
+    let n_layer = ld.n_layer()?;
     let d = ld.usize("embedding_length")?;
     let n_head = ld.usize("attention.head_count")?;
     let kv_heads = ld.per_layer_usize("attention.head_count_kv", n_layer).unwrap_or(vec![n_head; n_layer]);
